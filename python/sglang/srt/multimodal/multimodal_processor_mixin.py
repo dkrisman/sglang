@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import os
 from contextlib import contextmanager
 from typing import Any, List, Optional, Tuple
 
@@ -42,7 +43,10 @@ class MultimodalProcessorMixin:
     # `process_and_combine_mm_data` -- resolves that clone instead of
     # `self._processor`, so isolation does not depend on the subclass.
     supports_mm_processor_concurrency = True
-    video_preprocessing_device = None
+    # Personal stack: SGLANG_VIDEO_PREPROCESSING_DEVICE=cpu keeps video decode + resize off the GPU. On a 96 GB
+    # card at --mem-fraction-static 0.91, the tokenizer process's GPU allocations for a 120 s 720p clip (~4 GB)
+    # starved the scheduler into OOM. Drop when sgl-project/sglang#54679 (--mm-preprocessing-device) lands.
+    video_preprocessing_device = os.environ.get("SGLANG_VIDEO_PREPROCESSING_DEVICE") or None
     precompute_hash_before_cpu_transfer = False
     keep_mm_features_on_device = False
 
