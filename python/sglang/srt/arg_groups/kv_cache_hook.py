@@ -229,6 +229,14 @@ def handle_kv4_compatibility(server_args: Any) -> None:
     if cfg.kv_cache_dtype not in ("nvfp4", "fp4_mx_block16"):
         return
 
+    from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+    if is_qwen_qsa(model_config_of(server_args).hf_config):
+        raise ValueError(
+            f"--kv-cache-dtype={cfg.kv_cache_dtype} is not supported by the QSA "
+            "backend (Qwen4-Exp). Use --kv-cache-dtype=fp4_e4m3_block16 for FP4 KV."
+        )
+
     uses_mla = use_mla_backend(server_args)
     prefill_backend, decode_backend = attention_backends_of(resolved_view(server_args))
     attention_backend = resolved_view(server_args).attention_backend
