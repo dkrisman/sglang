@@ -1428,15 +1428,22 @@ class Qwen3VLForConditionalGeneration(nn.Module):
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         _require_vision(self)
         image_grid_thw = torch.concat([item.image_grid_thw for item in items], dim=0)
-        return self._get_visual_feature(items, image_grid_thw)
+        return self._get_visual_feature(
+            items, image_grid_thw, [item.image_grid_thw.shape[0] for item in items]
+        )
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         _require_vision(self)
         video_grid_thw = torch.concat([item.video_grid_thw for item in items], dim=0)
-        return self._get_visual_feature(items, video_grid_thw)
+        return self._get_visual_feature(
+            items, video_grid_thw, [item.video_grid_thw.shape[0] for item in items]
+        )
 
     def _get_visual_feature(
-        self, items: List[MultimodalDataItem], grid_thw: torch.Tensor
+        self,
+        items: List[MultimodalDataItem],
+        grid_thw: torch.Tensor,
+        rows_per_item: Optional[List[int]] = None,
     ) -> torch.Tensor:
         assert grid_thw.dim() == 2, grid_thw.dim()
         if self.use_data_parallel:
@@ -1449,16 +1456,71 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                 pixel_values_device=self.visual.device,
                 pixel_values_dtype=self.visual.dtype,
             )
+        groups = self._patch_bounded_item_groups(grid_thw, rows_per_item, len(items))
+        return torch.cat(
+            [
+                self._get_visual_feature_group(items, grid_thw, *group)
+                for group in groups
+            ],
+            dim=0,
+        )
+
+    def _get_visual_feature_group(
+        self,
+        items: List[MultimodalDataItem],
+        grid_thw: torch.Tensor,
+        item_start: int,
+        item_end: int,
+        row_start: int,
+        row_end: int,
+    ) -> torch.Tensor:
         pixel_values, borrowed_items, packed_ready = self._materialize_visual_items(
-            items, range(len(items)), preserve_for_reprefill=True
+            items, range(item_start, item_end), preserve_for_reprefill=True
         )
         assert pixel_values.dim() == 2, pixel_values.dim()
-        visual_features = self._run_visual_patch_bounded(pixel_values, grid_thw)
+        visual_features = self._run_visual_patch_bounded(
+            pixel_values, grid_thw[row_start:row_end]
+        )
         if borrowed_items:
             self._offload_packed_visual_inputs(
                 pixel_values, borrowed_items, packed_ready
             )
         return visual_features
+
+    @staticmethod
+    def _patch_bounded_item_groups(
+        grid_thw: torch.Tensor, rows_per_item: Optional[List[int]], num_items: int
+    ) -> List[Tuple[int, int, int, int]]:
+        """Split items into (item_start, item_end, row_start, row_end) groups of at
+        most ``SGLANG_VIT_MAX_PATCHES`` pre-merge patches, so only one group's pixel
+        values are materialized on the GPU at a time (the row bound alone still
+        materializes the whole step's pixels first). An item above the cap is its
+        own group; the row bound then splits it further."""
+        whole = [(0, num_items, 0, grid_thw.shape[0])]
+        max_patches = envs.SGLANG_VIT_MAX_PATCHES.get()
+        if (
+            not max_patches
+            or max_patches <= 0
+            or rows_per_item is None
+            or len(rows_per_item) != num_items
+            or sum(rows_per_item) != grid_thw.shape[0]
+        ):
+            return whole
+        patches_per_row = grid_thw.prod(dim=1).tolist()
+        if sum(patches_per_row) <= max_patches:
+            return whole
+        groups = []
+        item_start = row_start = row = 0
+        budget = 0
+        for index, rows in enumerate(rows_per_item):
+            item_patches = int(sum(patches_per_row[row : row + rows]))
+            if budget > 0 and budget + item_patches > max_patches:
+                groups.append((item_start, index, row_start, row))
+                item_start, row_start, budget = index, row, 0
+            budget += item_patches
+            row += rows
+        groups.append((item_start, num_items, row_start, row))
+        return groups
 
     def _run_visual_patch_bounded(
         self, pixel_values: torch.Tensor, grid_thw: torch.Tensor
